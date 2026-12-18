@@ -17,6 +17,19 @@ one tap after a good print; Final files get a green badge and their own
 **Final** entry in the sidebar. Select mode has **Set status…** for many files.
 Stored as `ph_files.stage`.
 
+**Missing files** (Tidy up): files with a name in the hub but no stored 3D file
+(usually added before file storage worked). Cards say **File missing**; the list
+says how to fix them (Add folder, pick the folder they came from) and which folders
+they came from. Other picture-less cards say **Picture coming…**, **Uploading…** or
+**No picture** (it couldn't be drawn, or STEP). Preview failures no longer pop up a
+message on every load; they show on the card and in its panel.
+
+**Long names:** card names wrap to two lines. When several cards start the same way
+("FLINT SORT CADDY - piece 2 - side strip"), each card leads with the part that
+differs and shows the shared start underneath. When 3 or more loose files share a
+name start, a line above the grid offers **Make a set of N** (or **Not a set**,
+remembered in the browser).
+
 **Sets** (multi-piece prints): in Select mode, pick 2+ files and press **Make
 set**; it's named from what the pieces' names share, and you can rename it. A
 set shows as one card in the list (its pieces don't show on their own unless
@@ -30,6 +43,12 @@ instead of its file name (downloads keep the file name) and **Notes**. Sets
 have tags and notes too. Search looks at names, titles and notes; the sidebar
 tag filter includes set tags. Titles and notes are hub-only: the file on your
 Mac isn't renamed.
+
+**Filament** (Settings): one row per spool with its color, material, brand,
+grams left (with a bar), full-spool grams and cost. Cost per gram is worked
+out from those (`costPerGram` in `src/FilamentPage.jsx`, for the Shop's cost
+calculator later). **Used ___ g** subtracts after a print; under 150 g a spool
+is marked Low. Stored in `ph_spools`. Printers are under **Printers**.
 
 **Sellable:** a gold shelf in the sidebar for prints that are clean, tested and
 worth selling. Open a file and press **+ Sellable**, then type an asking price;
@@ -75,6 +94,14 @@ a `.zip` don't carry a date. Stored as `ph_files.modified`.
 project…**, **Move to folder…** (inside a project), **★ Favorite**, **$ Sellable**
 or **Delete**. Favorite and Sellable turn the mark on for all picked files, or
 off if they all have it already.
+
+**Mac cleanup** keeps the hub and the Mac matching with one Terminal command,
+`bash <(curl -fsSL <site>/api/sync-script)`. It scans the Mac once (home folder
+and iCloud Drive), then: (1) lists the files deleted in the hub that are still on
+the Mac, asks y/n, moves them to the Trash and clears the hub's list; (2) sends the
+names and sizes of the Mac's 3D files back. **Show results** then lists **Gone
+from your Mac**: hub files with no match, to delete from the hub (nothing on the
+Mac changes). The Mac's list is kept in `ph_meta` (`mac-inventory`).
 
 **Duplicates** (Settings): **Scan for duplicates** compares every stored file
 that shares a type and size with another, byte for byte, so it finds exact

@@ -3,9 +3,10 @@ import './printhub.css'
 import { autoPlace, normalize } from './autosort'
 import { grabDropped, fromPicker, expand } from './collect'
 import { makeThumb, canThumb } from './thumbs'
-import { cleanupScript, downloadText } from './cleanup'
 import DuplicatesPage from './DuplicatesPage'
 import { TrashPage, MacLinkPage, linkHealth } from './TrashAndLink'
+import FilamentPage from './FilamentPage'
+import GoneFromMac from './GoneFromMac'
 import { useCardEntrance, useEntrance } from './motion'
 import {
   loadAll, saveFile, saveSet, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, trashFiles, restoreFiles, emptyTrash, syncNow, markRemoved, reportProblem, changeFolder, moveToFolder,
@@ -37,6 +38,14 @@ const fmtDate = (t) => new Date(t).toLocaleDateString(undefined, { month: 'short
 const fileDate = (f) => f.modified || f.added
 // The hub's display title, or the file name when there's none
 const shownName = (f) => f.title || f.name
+// Splits "FLINT SORT CADDY - piece 2 - side strip" at its first separator
+// (" - ", "_" or " (") after at least 6 characters: ['FLINT SORT CADDY', 'piece 2 - side strip'].
+// Names without one come back as [null, name].
+const splitName = (name) => {
+  const m = /^(.{6,}?)(\s+[-\u2013\u2014]\s+|_|\s+(?=\())(.+)$/.exec(name)
+  return m ? [m[1].trim(), m[3].trim()] : [null, name]
+}
+const NOT_SET_KEY = 'printhub-not-a-set'
 const SORTS = { newest: 'Newest first', oldest: 'Oldest first', name: 'Name A–Z', added: 'Recently added' }
 const SORT_KEY = 'printhub-sort'
 // Status of a print file. Guessed from the name when it's added.
@@ -62,11 +71,13 @@ export default function PrintHub() {
   const [storage, setStorage] = useState('none')
   const [files, setFiles] = useState([])
   const [printers, setPrinters] = useState([])
+  const [spools, setSpools] = useState([]) // filament inventory
   const [materials, setMaterials] = useState([])
   const [projects, setProjects] = useState([])
   const [removed, setRemoved] = useState([]) // Mac cleanup list
   const [trash, setTrash] = useState([])
   const [link, setLink] = useState(null) // Mac link: { seen, status, inbox, scanPending }
+  const [macCheck, setMacCheck] = useState(null) // last 'Compare with my Mac' result
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState(() => new Set())
   const [draft, setDraft] = useState(() => ({ printer: '', material: 'PLA', nozzle: 215, bed: 60, supports: 'None', result: 'Success', ...(readDraft() || {}) }))
@@ -107,10 +118,12 @@ export default function PrintHub() {
     setSets(data.sets || [])
     setPrinters(data.printers)
     setMaterials(data.materials)
+    setSpools(data.spools || [])
     setProjects(data.projects || [])
     setRemoved(data.removed || [])
     setTrash(data.trash || [])
     setLink(data.link || null)
+    setMacCheck(data.macCheck || null)
     setDraft((d) => (data.printers.some((p) => p.name === d.printer) ? d : { ...d, printer: data.printers[0]?.name || '' }))
     setLoad({ state: 'ready', error: '' })
   }, [])
@@ -182,7 +195,8 @@ export default function PrintHub() {
     } finally {
       thumbBusy.current = false
       setThumbProgress(null)
-      if (failed) showToast(`${failed} preview${failed === 1 ? '' : 's'} couldn't be made: ${lastError}`, 8000)
+      // failures show on each card ("No picture") and in its panel, not as a toast on every load
+      if (failed) console.warn(`Print Hub: ${failed} preview(s) couldn't be made; last error: ${lastError}`)
     }
   }, [showToast])
   const retryThumb = (f) => {
@@ -367,7 +381,7 @@ export default function PrintHub() {
 
   // Printer/material/project rows save a moment after you stop typing
   const profileTimers = useRef({})
-  const profiles = { printers: [printers, setPrinters], materials: [materials, setMaterials], projects: [projects, setProjects] }
+  const profiles = { printers: [printers, setPrinters], materials: [materials, setMaterials], projects: [projects, setProjects], spools: [spools, setSpools] }
   const editProfile = (kind, id, key, val) => {
     const [rows, setRows] = profiles[kind]
     const next = rows.map((r) => (r.id === id ? { ...r, [key]: val } : r))
@@ -556,8 +570,8 @@ export default function PrintHub() {
     : sort === 'oldest' ? (a, b) => fileDate(a) - fileDate(b)
     : (a, b) => fileDate(b) - fileDate(a)
   const shown = useMemo(() => (curSet ? files.filter((f) => f.setId === curSet.id) : files.filter((f) =>
-    (showPieces || !f.setId) &&
-    (cat === 'All' || (cat === 'Favorites' ? f.fav : cat === 'Sellable' ? f.sellable : cat === 'Final' ? f.stage === 'final' : cat === 'Unsorted' ? !f.projectId : f.category === cat)) &&
+    (showPieces || !f.setId || cat === 'Missing') &&
+    (cat === 'All' || (cat === 'Favorites' ? f.fav : cat === 'Sellable' ? f.sellable : cat === 'Final' ? f.stage === 'final' : cat === 'Missing' ? !f.hasFile : cat === 'Unsorted' ? !f.projectId : f.category === cat)) &&
     (!project || f.projectId === project) &&
     (!activeFolder || (activeFolder === LOOSE ? !f.subfolder : f.subfolder === activeFolder)) &&
     (!tag || f.tags.includes(tag)) &&
@@ -566,7 +580,7 @@ export default function PrintHub() {
 
   // Set cards in the main list (one card per set), filtered like files
   const setCards = useMemo(() => {
-    if (curSet || showPieces || activeFolder) return []
+    if (curSet || showPieces || activeFolder || cat === 'Missing') return []
     return sets.map((st) => {
       const pieces = files.filter((f) => f.setId === st.id)
       return { ...st, pieces, setCard: true, added: st.added, modified: Math.max(0, ...pieces.map(fileDate)), allTags: [...new Set([...(st.tags || []), ...pieces.flatMap((f) => f.tags)])] }
@@ -577,15 +591,60 @@ export default function PrintHub() {
       (!ql || [st.name, st.notes].some((v) => (v || '').toLowerCase().includes(ql)) || st.pieces.some((f) => shownName(f).toLowerCase().includes(ql))))
   }, [sets, files, curSet, showPieces, activeFolder, cat, project, tag, ql]) // eslint-disable-line react-hooks/exhaustive-deps
   const items = [...setCards, ...shown].sort(fileSort)
+  // Cards whose names start the same way: lead with the part that differs
+  const prefixCount = useMemo(() => {
+    const c = new Map()
+    for (const f of shown) { if (f.title) continue; const [pre] = splitName(f.name); if (pre) c.set(pre.toLowerCase(), (c.get(pre.toLowerCase()) || 0) + 1) }
+    return c
+  }, [shown])
+  const cardName = (f) => {
+    if (f.title) return { main: f.title, sub: null }
+    const [pre, rest] = splitName(f.name)
+    return pre && prefixCount.get(pre.toLowerCase()) > 1 ? { main: rest, sub: pre } : { main: f.name, sub: null }
+  }
+  // 3+ loose files sharing a name start probably belong in one set
+  const [notSets, setNotSets] = useState(() => { try { return JSON.parse(localStorage.getItem(NOT_SET_KEY) || '[]') } catch { return [] } })
+  const setSuggestion = useMemo(() => {
+    if (curSet || selecting) return null
+    const groups = new Map()
+    for (const f of shown) {
+      if (f.setId) continue
+      const [pre] = splitName(f.name)
+      if (!pre) continue
+      const k = pre.toLowerCase()
+      if (notSets.includes(k)) continue
+      if (!groups.has(k)) groups.set(k, { prefix: pre, ids: [] })
+      groups.get(k).ids.push(f.id)
+    }
+    return [...groups.values()].filter((g) => g.ids.length >= 3).sort((a, b) => b.ids.length - a.ids.length)[0] || null
+  }, [shown, notSets, curSet, selecting])
+  const dismissSuggestion = (prefix) => {
+    const next = [...notSets, prefix.toLowerCase()]
+    setNotSets(next)
+    try { localStorage.setItem(NOT_SET_KEY, JSON.stringify(next)) } catch { /* private mode */ }
+  }
   const allTags = useMemo(() => [...new Set([...files.flatMap((f) => f.tags), ...sets.flatMap((x) => x.tags || [])])].sort(), [files, sets])
 
   const navCount = (label) =>
     label === 'All' ? files.length : label === 'Favorites' ? files.filter((f) => f.fav).length
       : label === 'Sellable' ? files.filter((f) => f.sellable).length
       : label === 'Final' ? files.filter((f) => f.stage === 'final').length
+      : label === 'Missing' ? files.filter((f) => !f.hasFile).length
       : label === 'Unsorted' ? files.filter((f) => !f.projectId).length : files.filter((f) => f.category === label).length
-  const catTitle = activeProject ? activeProject.name : cat === 'All' ? 'All files' : cat
+  const catTitle = activeProject ? activeProject.name : cat === 'All' ? 'All files' : cat === 'Missing' ? 'Missing files' : cat
   const projectFiles = activeProject ? files.filter((f) => f.projectId === activeProject.id) : []
+  // Missing files: which Mac folders they came from, so he knows what to re-add
+  const missingFrom = useMemo(() => {
+    if (cat !== 'Missing') return []
+    const c = new Map()
+    for (const f of files) {
+      if (f.hasFile) continue
+      const parts = (f.sourcePath || '').split('/')
+      const k = parts.length > 1 ? parts[0] : ''
+      c.set(k, (c.get(k) || 0) + 1)
+    }
+    return [...c.entries()].sort((a, b) => b[1] - a[1])
+  }, [files, cat])
   const heading = curSet ? curSet.name : tag ? `${catTitle} · #${tag}` : catTitle
   const selected = files.find((f) => f.id === sel)
 
@@ -620,28 +679,38 @@ export default function PrintHub() {
 
       <div className="ph-body-row">
         <aside className="ph-side">
-          <nav className="ph-nav">
+          <nav className="ph-nav ph-nav-tidy" aria-label="Tidy up">
+            <div className="ph-label">Tidy up</div>
+            <NavItem label="Unsorted" attention count={navCount('Unsorted')} active={view === 'catalog' && !project && cat === 'Unsorted'}
+              onClick={() => { setCat('Unsorted'); setProject(null); setOpenSet(null); setView('catalog') }} />
+            {navCount('Missing') > 0 && (
+              <NavItem label="Missing files" attention count={navCount('Missing')} active={view === 'catalog' && !project && cat === 'Missing'}
+                onClick={() => { setCat('Missing'); setProject(null); setOpenSet(null); setView('catalog') }} />
+            )}
+            <NavItem label="Duplicates" count="" active={view === 'duplicates'} onClick={() => setView('duplicates')} />
+            <NavItem label="Mac cleanup" attention count={removed.length} active={view === 'cleanup'} onClick={() => setView('cleanup')} />
+            <NavItem label="Trash" count={trash.length || ''} active={view === 'trash'} onClick={() => setView('trash')} />
+          </nav>
+          <nav className="ph-nav" aria-label="Library">
             <div className="ph-label">Library</div>
-            {['All', 'Favorites', 'Final', 'Sellable', ...CATS, 'Unsorted'].map((label) => (
+            {['All', 'Favorites', 'Final', 'Sellable', ...CATS].map((label) => (
               <NavItem key={label} label={label} gold={label === 'Sellable'} count={navCount(label)} active={view === 'catalog' && !project && cat === label}
                 onClick={() => { setCat(label); setProject(null); setOpenSet(null); setView('catalog') }} />
             ))}
           </nav>
-          <nav className="ph-nav">
+          <nav className="ph-nav" aria-label="Projects">
             <div className="ph-label">Projects</div>
             <NavItem label="All projects" count={projects.length} active={view === 'projects'} onClick={() => setView('projects')} />
             {activeProject && view === 'catalog' && (
               <NavItem label={activeProject.name} count={files.filter((f) => f.projectId === project).length} active onClick={() => {}} />
             )}
           </nav>
-          <nav className="ph-nav">
+          <nav className="ph-nav" aria-label="Settings">
             <div className="ph-label">Settings</div>
             <NavItem label="Printers" count={printers.length} active={view === 'printers'} onClick={() => setView('printers')} />
             <NavItem label="Materials" count={materials.length} active={view === 'materials'} onClick={() => setView('materials')} />
-            <NavItem label="Duplicates" count="" active={view === 'duplicates'} onClick={() => setView('duplicates')} />
-            <NavItem label="Trash" count={trash.length || ''} active={view === 'trash'} onClick={() => setView('trash')} />
+            <NavItem label="Filament" count={spools.length} active={view === 'filament'} onClick={() => setView('filament')} />
             <NavItem label="Mac link" count={<span className={'ph-link-dot is-' + linkHealth(link).tone} />} active={view === 'link'} onClick={() => setView('link')} />
-            {removed.length > 0 && <NavItem label="Mac cleanup" count={removed.length} active={view === 'cleanup'} onClick={() => setView('cleanup')} />}
           </nav>
           {view === 'catalog' && allTags.length > 0 && (
             <div className="ph-tags-block">
@@ -660,8 +729,8 @@ export default function PrintHub() {
           {/* Phone: one swipeable row of filters instead of the sidebar */}
           {load.state === 'ready' && view === 'catalog' && !curSet && (
             <div className="ph-phone-filters" role="toolbar" aria-label="Filter files">
-              {['All', 'Favorites', 'Final', 'Sellable', ...CATS, 'Unsorted'].map((label) => (
-                <button key={label} className={'ph-fchip' + (!project && !tag && cat === label ? ' is-on' : '') + (label === 'Sellable' ? ' is-gold' : '')}
+              {['All', 'Unsorted', ...(navCount('Missing') > 0 ? ['Missing'] : []), 'Favorites', 'Final', 'Sellable', ...CATS].map((label) => (
+                <button key={label} className={'ph-fchip' + (!project && !tag && cat === label ? ' is-on' : '') + (label === 'Sellable' ? ' is-gold' : '') + ((label === 'Unsorted' || label === 'Missing') && navCount(label) > 0 ? ' is-waiting' : '')}
                   onClick={() => { setCat(label); setProject(null); setTag(null); setOpenSet(null) }}>
                   {label} <span className="ph-mono">{navCount(label)}</span>
                 </button>
@@ -695,7 +764,7 @@ export default function PrintHub() {
                   )}
                 </div>
                 <div className="ph-head-actions">
-                  {!curSet && sets.length > 0 && (
+                  {!curSet && cat !== 'Missing' && sets.length > 0 && (
                     <label className="ph-toggle"><input type="checkbox" checked={showPieces} onChange={(e) => setShowPieces(e.target.checked)} /> Show set pieces</label>
                   )}
                   <select className="ph-proj-select" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort files">
@@ -788,6 +857,24 @@ export default function PrintHub() {
                   )}
                 </div>
               )}
+              {setSuggestion && (
+                <div className="ph-suggest" role="status">
+                  <span><strong>{setSuggestion.ids.length} files</strong> start with “{setSuggestion.prefix}”. They look like one print.</span>
+                  <button className="ph-btn-sm" onClick={() => makeSet(setSuggestion.ids)}>Make a set of {setSuggestion.ids.length}</button>
+                  <button className="ph-btn-link-sm" onClick={() => dismissSuggestion(setSuggestion.prefix)}>Not a set</button>
+                </div>
+              )}
+              {cat === 'Missing' && shown.length > 0 && (
+                <div className="ph-project-notes">
+                  These files have a name here but no 3D file stored, so they have no picture and can't be downloaded. Most were added before file storage worked.
+                  {' '}<strong>To fix them:</strong> press <strong>Add folder</strong> and pick the folder they came from. The hub fills them in; nothing is doubled.
+                  {missingFrom.length > 0 && (
+                    <span className="ph-missing-from">
+                      {' '}They came from: {missingFrom.slice(0, 4).map(([k, n]) => `${k || 'loose files (no folder)'} (${n})`).join(', ')}{missingFrom.length > 4 ? ', and others' : ''}.
+                    </span>
+                  )}
+                </div>
+              )}
               {cat === 'Unsorted' && !activeProject && shown.length > 0 && (
                 <div className="ph-project-notes">These files didn't match any project's keywords. Open one to pick a project, or add keywords on the Projects page.</div>
               )}
@@ -810,7 +897,15 @@ export default function PrintHub() {
                         <div className={'ph-thumb' + (f.thumbV ? ' has-img' : '')}>
                           {f.thumbV
                             ? <><img className="ph-thumb-img" src={thumbUrl(f.id, f.thumbV)} alt="" loading="lazy" /><span className="ph-badge ph-badge-corner">{f.ext.toUpperCase()}</span></>
-                            : <span className="ph-badge">{f.ext.toUpperCase()}</span>}
+                            : <>
+                              <span className="ph-badge">{f.ext.toUpperCase()}</span>
+                              <span className={'ph-thumb-state' + (!f.hasFile ? ' is-missing' : '')}>
+                                {!f.hasFile ? 'File missing'
+                                  : uploading[f.id] != null ? 'Uploading…'
+                                  : thumbErrors[f.id] || !canThumb(f.ext) ? 'No picture'
+                                  : 'Picture coming…'}
+                              </span>
+                            </>}
                           <button className="ph-fav" style={{ color: f.fav ? BLUE : 'var(--muted)' }}
                             aria-label={f.fav ? 'Remove favorite' : 'Add favorite'}
                             onClick={(e) => { e.stopPropagation(); toggleFav(f.id) }}>{f.fav ? '★' : '☆'}</button>
@@ -819,7 +914,12 @@ export default function PrintHub() {
                           {inSet && <span className="ph-piece-tag" title={`Piece of ${inSet.name}`}>▣ {inSet.name}</span>}
                         </div>
                         <div className="ph-card-body">
-                          <div className="ph-card-name" title={f.title ? `${f.name}.${f.ext}` : undefined}>{shownName(f)}</div>
+                          {(() => { const n = cardName(f); return (
+                            <div className="ph-card-name" title={`${f.name}.${f.ext}`}>
+                              {n.main}
+                              {n.sub && <span className="ph-card-prefix">{n.sub}</span>}
+                            </div>
+                          ) })()}
                           <div className="ph-card-date ph-mono">{fmtDate(sort === 'added' ? f.added : fileDate(f))}</div>
                           <div className="ph-card-meta">
                             <span className="ph-ellipsis">{activeProject ? (f.subfolder || 'Not in a folder') : (projectName(f.projectId) || f.category)}</span>
@@ -890,9 +990,21 @@ export default function PrintHub() {
           {load.state === 'ready' && view === 'cleanup' && (
             <CleanupPage
               removed={removed}
-              onDownload={() => downloadText('print-hub-cleanup.sh', cleanupScript(removed))}
               onDone={(ids) => { setRemoved((r) => r.filter((x) => !ids.includes(x.id))); markRemoved(ids).catch(saveFailed) }}
             />
+          )}
+          {load.state === 'ready' && view === 'cleanup' && (
+            <GoneFromMac files={files} macCheck={macCheck} projectName={projectName}
+              onDelete={(ids) => {
+                filesRef.current = filesRef.current.filter((f) => !ids.includes(f.id))
+                setFiles(filesRef.current)
+                deleteFiles(ids, false).then(() => showToast(`Deleted ${ids.length} file${ids.length === 1 ? '' : 's'} from the hub`)).catch(saveFailed)
+              }} />
+          )}
+
+          {load.state === 'ready' && view === 'filament' && (
+            <FilamentPage spools={spools} materials={materials} onEdit={editProfile} onRemove={removeProfile}
+              onAdd={() => addProfile('spools', { id: uid('sp'), brand: '', material: 'PLA', colorName: '', colorHex: '#cccccc', gramsLeft: 1000, spoolGrams: 1000, cost: '', notes: '' })} />
           )}
 
           {load.state === 'ready' && view === 'materials' && (
@@ -934,7 +1046,7 @@ export default function PrintHub() {
           <button disabled={view !== 'catalog' || !shown.length} onClick={() => { setSelecting(true); setMoreOpen(false) }}>
             <span aria-hidden="true">✓</span>Select
           </button>
-          <button className={moreOpen || ['printers', 'materials', 'duplicates', 'trash', 'link', 'cleanup'].includes(view) ? 'is-on' : ''} onClick={() => setMoreOpen((v) => !v)}>
+          <button className={moreOpen || ['printers', 'materials', 'filament', 'duplicates', 'trash', 'link', 'cleanup'].includes(view) ? 'is-on' : ''} onClick={() => setMoreOpen((v) => !v)}>
             <span aria-hidden="true">⋯</span>More
           </button>
         </nav>
@@ -943,11 +1055,16 @@ export default function PrintHub() {
         <>
           <div className="ph-backdrop ph-sheet-backdrop" onClick={() => setMoreOpen(false)} />
           <div className="ph-sheet" role="dialog" aria-label="More" ref={sheetRef}>
-            {[['printers', 'Printers', printers.length], ['materials', 'Materials', materials.length], ['duplicates', 'Duplicates', ''], ['trash', 'Trash', trash.length || ''],
-              ['link', 'Mac link', <span key="dot" className={'ph-link-dot is-' + linkHealth(link).tone} />], ...(removed.length ? [['cleanup', 'Mac cleanup', removed.length]] : [])].map(([v, l, n]) => (
-              <button key={v} className={'ph-sheet-item' + (view === v ? ' is-on' : '')} onClick={() => { setView(v); setMoreOpen(false) }}>
-                <span>{l}</span><span className="ph-mono ph-nav-count">{n}</span>
-              </button>
+            {[['Tidy up', [['duplicates', 'Duplicates', ''], ['cleanup', 'Mac cleanup', removed.length], ['trash', 'Trash', trash.length || '']]],
+              ['Settings', [['printers', 'Printers', printers.length], ['materials', 'Materials', materials.length], ['filament', 'Filament', spools.length], ['link', 'Mac link', <span key="dot" className={'ph-link-dot is-' + linkHealth(link).tone} />]]]].map(([group, items]) => (
+              <div key={group} className="ph-sheet-group" role="group" aria-label={group}>
+                <div className="ph-label">{group}</div>
+                {items.map(([v, l, n]) => (
+                  <button key={v} className={'ph-sheet-item' + (view === v ? ' is-on' : '')} onClick={() => { setView(v); setMoreOpen(false) }}>
+                    <span>{l}</span><span className={'ph-mono ph-nav-count' + (v === 'cleanup' && n > 0 ? ' is-waiting' : '')}>{n}</span>
+                  </button>
+                ))}
+              </div>
             ))}
           </div>
         </>
@@ -1075,11 +1192,13 @@ function TagBox({ tags, onChange }) {
   )
 }
 
-function NavItem({ label, count, active, onClick, gold }) {
+// attention: the count is work waiting (Unsorted, Mac cleanup), so it's marked when above 0
+function NavItem({ label, count, active, onClick, gold, attention }) {
+  const waiting = attention && Number(count) > 0
   return (
     <button className={'ph-nav-item' + (active ? ' is-active' : '') + (gold ? ' is-gold' : '')} onClick={onClick}>
       <span>{gold ? '$ ' : ''}{label}</span>
-      <span className="ph-mono ph-nav-count">{count}</span>
+      <span className={'ph-mono ph-nav-count' + (waiting ? ' is-waiting' : '')}>{count}</span>
     </button>
   )
 }
@@ -1416,41 +1535,37 @@ function ProjectsPage({ projects, files, onEdit, onRemove, onAdd, onOpen }) {
   )
 }
 
-function CleanupPage({ removed, onDownload, onDone }) {
+function CleanupPage({ removed, onDone }) {
   const [copied, setCopied] = useState(false)
-  // bash <(…) rather than curl | bash, so the script can still ask y/n
-  const runCmd = `bash <(curl -fsSL ${window.location.origin}/api/cleanup-script)`
+  // one command for both directions; bash <(…) rather than curl | bash, so it can still ask y/n
+  const runCmd = `bash <(curl -fsSL ${window.location.origin}/api/sync-script)`
   return (
     <>
       <div className="ph-head-row" style={{ marginBottom: 6 }}>
         <h1 className="ph-h1">Mac cleanup</h1>
       </div>
-      <div className="ph-sub">Files you delete here are listed below so you can remove the originals from your Mac too.</div>
-      {removed.length === 0 ? (
-        <div className="ph-empty">
-          <div className="ph-empty-title">Nothing to clean up</div>
-          <div>When you delete files in Print Hub, they show up here.</div>
-        </div>
-      ) : (
-        <>
-          <ol className="ph-steps">
-            <li>
-              Open <strong>Terminal</strong> on your Mac, paste this, and press Return:
-              <div className="ph-cmd-row">
-                <code className="ph-code ph-cmd">{runCmd}</code>
-                <button className="ph-btn-primary"
-                  onClick={() => navigator.clipboard?.writeText(runCmd).then(() => setCopied(true)).catch(() => {})}>
-                  {copied ? 'Copied' : 'Copy command'}
-                </button>
-              </div>
-              <span className="ph-muted13">It cleans up these {removed.length} file{removed.length === 1 ? '' : 's'}. </span>
-              <button className="ph-btn-link-sm" onClick={onDownload}>Or download the script</button>
-            </li>
-            <li>It shows what it found and asks before moving anything to the Trash (you can still put files back from the Trash).</li>
-            <li>
-              When it's done: <button className="ph-btn-outline" onClick={() => onDone(removed.map((r) => r.id))}>Mark all as done</button>
-            </li>
-          </ol>
+      <div className="ph-sub">Keep the hub and your Mac matching. One command does both directions.</div>
+      <ol className="ph-steps ph-sync-steps">
+        <li>
+          Open <strong>Terminal</strong> on your Mac, paste this, and press Return:
+          <div className="ph-cmd-row">
+            <code className="ph-code ph-cmd">{runCmd}</code>
+            <button className="ph-btn-primary" onClick={() => navigator.clipboard?.writeText(runCmd).then(() => setCopied(true)).catch(() => {})}>
+              {copied ? 'Copied' : 'Copy command'}
+            </button>
+          </div>
+          <span className="ph-muted13">
+            It moves the files you deleted here to your Mac's Trash (it lists them and asks first), then sends the names and sizes of your Mac's 3D files back here.
+          </span>
+        </li>
+        <li>When it says Done: <button className="ph-btn-outline" onClick={() => window.location.reload()}>Show results</button></li>
+      </ol>
+
+      <section className="ph-gone" aria-labelledby="del-h">
+        <h2 className="ph-h2" id="del-h">Deleted here, still on your Mac</h2>
+        {removed.length === 0 ? (
+          <div className="ph-muted13">Nothing waiting. Files you delete in the hub show up here until the command removes them from your Mac.</div>
+        ) : (
           <div className="ph-table">
             <div style={{ minWidth: 600 }}>
               <div className="ph-tr ph-th ph-mono" style={{ gridTemplateColumns: '1.4fr 0.5fr 1.6fr 0.7fr 130px' }}>
@@ -1467,8 +1582,8 @@ function CleanupPage({ removed, onDownload, onDone }) {
               ))}
             </div>
           </div>
-        </>
-      )}
+        )}
+      </section>
     </>
   )
 }
