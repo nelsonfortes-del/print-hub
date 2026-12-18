@@ -8,8 +8,9 @@ import DuplicatesPage from './DuplicatesPage'
 import FilamentPage from './FilamentPage'
 import GoneFromMac from './GoneFromMac'
 import { useCardEntrance, useEntrance } from './motion'
+import DesignSteps from './DesignSteps'
 import {
-  loadAll, saveFile, saveSet, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, markRemoved, reportProblem, changeFolder, moveToFolder,
+  loadAll, saveFile, saveSet, saveDesign, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, markRemoved, reportProblem, changeFolder, moveToFolder,
 } from './store'
 
 // Print Hub: a catalog of 3D-print files with a print log per file, plus
@@ -72,6 +73,7 @@ export default function PrintHub() {
   const [files, setFiles] = useState([])
   const [printers, setPrinters] = useState([])
   const [spools, setSpools] = useState([]) // filament inventory
+  const [designs, setDesigns] = useState({}) // design steps per project id
   const [materials, setMaterials] = useState([])
   const [projects, setProjects] = useState([])
   const [removed, setRemoved] = useState([]) // Mac cleanup list
@@ -118,6 +120,7 @@ export default function PrintHub() {
     setPrinters(data.printers)
     setMaterials(data.materials)
     setSpools(data.spools || [])
+    setDesigns(data.designs || {})
     setProjects(data.projects || [])
     setRemoved(data.removed || [])
     setMacCheck(data.macCheck || null)
@@ -812,6 +815,16 @@ export default function PrintHub() {
                 </div>
               )}
               {activeProject?.notes && <div className="ph-project-notes">{activeProject.notes}</div>}
+              {activeProject && !selecting && (
+                <DesignSteps key={activeProject.id} project={activeProject} files={projectFiles}
+                  design={designs[activeProject.id] || {}}
+                  onSave={(d) => {
+                    const prev = designs[activeProject.id]
+                    setDesigns((m) => ({ ...m, [activeProject.id]: d }))
+                    return saveDesign({ projectId: activeProject.id, ...d }).catch((e) => { setDesigns((m) => ({ ...m, [activeProject.id]: prev })); saveFailed(e) })
+                  }}
+                  onOpenFile={(id) => setSel(id)} showToast={showToast} />
+              )}
               {activeProject && (
                 <div className="ph-folders">
                   <button className={'ph-folder' + (!activeFolder ? ' is-on' : '')} onClick={() => setFolder(null)}>

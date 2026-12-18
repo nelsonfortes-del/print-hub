@@ -228,6 +228,7 @@ export async function loadAll() {
     projects: projects.map((p) => ({ ...p, folders: Array.isArray(p.folders) ? p.folders : JSON.parse(p.folders || '[]') })),
     sets: sets.map(setRow),
     spools: spools.map(spoolRow),
+    designs: await loadDesigns(),
     removed: await listRemoved(),
     macCheck: await macCheck(files.map(fileRow)),
     storage: storageMode(),
@@ -552,4 +553,34 @@ export async function macCheck(files) {
   const have = new Set(inv.keys || [])
   const gone = files.filter((f) => !have.has(macKey(`${f.name}.${f.ext}`, f.size))).map((f) => f.id)
   return { at: Number(inv.at), count: Number(inv.count) || 0, gone }
+}
+
+// ---------- design steps (per project) ----------
+// Idea, concept picture and chosen 3D model for each project, kept in ph_meta
+// as "design:<project id>" (JSON). No new table or column.
+
+const IMAGE_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/
+const MAX_IMAGE = 900000 // characters of the data URL (about 650 KB of picture)
+
+export async function loadDesigns() {
+  const rows = await q("select key, value from ph_meta where key like 'design:%'")
+  const out = {}
+  for (const r of rows) {
+    try { out[r.key.slice(7)] = JSON.parse(r.value) } catch { /* skip a broken row */ }
+  }
+  return out
+}
+
+export async function saveDesign(body) {
+  const id = okId(body.projectId)
+  const image = typeof body.image === 'string' && body.image.length <= MAX_IMAGE && IMAGE_RE.test(body.image) ? body.image : ''
+  if (body.image && !image) throw httpError(400, 'That picture is too big or not a picture')
+  const value = JSON.stringify({
+    idea: str(body.idea, 2000),
+    image,
+    modelFileId: body.modelFileId ? okId(body.modelFileId) : '',
+    updated: Date.now(),
+  })
+  await q('insert into ph_meta (key, value) values ($1, $2) on conflict (key) do update set value = excluded.value', ['design:' + id, value])
+  return { ok: true }
 }

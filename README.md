@@ -46,6 +46,14 @@ nickname (K1, K4, 5M) is ignored when matching. **Show all versions** lists ever
 file again; Select mode and Missing files always show every file. Worked out from
 names only (`src/versions.js`), nothing is stored.
 
+**Design steps:** the top of each project shows five steps with a progress bar
+and the next step to do: **Idea** (a few lines on what it's for), **Concept
+picture** (a sketch, photo or Meshy picture, shrunk in the browser to 900 px),
+**3D model** (pick one of the project's files), **Test print** (done once any file
+in the project has a logged print) and **Final** (done once a file is marked
+Final). The first three are saved in `ph_meta` as `design:<project id>`, so no
+table or column was added. Code: `src/DesignSteps.jsx`.
+
 **Titles, notes and tags:** each file can have a **Title** shown in the hub
 instead of its file name (downloads keep the file name) and **Notes**. Sets
 have tags and notes too. Search looks at names, titles and notes; the sidebar
