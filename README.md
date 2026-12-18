@@ -38,6 +38,14 @@ set shows as one card in the list (its pieces don't show on their own unless
 deleted). **Add to set…** in Select mode adds files to an existing set. Stored
 in `ph_sets` and `ph_files.set_id`.
 
+**Versions:** files named the same except for **v1**, **v2** … or **FINAL**
+(e.g. "3D Crown Pedestal v1", "… v2", "… FINAL K4") are versions of one model. The
+list shows one card per model, the newest version (FINAL counts as newest), with a
+"v2 · 3 versions" chip. Its panel lists every version to jump between. The printer
+nickname (K1, K4, 5M) is ignored when matching. **Show all versions** lists every
+file again; Select mode and Missing files always show every file. Worked out from
+names only (`src/versions.js`), nothing is stored.
+
 **Titles, notes and tags:** each file can have a **Title** shown in the hub
 instead of its file name (downloads keep the file name) and **Notes**. Sets
 have tags and notes too. Search looks at names, titles and notes; the sidebar
