@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { versionInfo, versionGroups } from './versions.js'
 import './printhub.css'
-import { matchProject, normalize } from './autosort'
+import { autoPlace, normalize } from './autosort'
 import { grabDropped, fromPicker, expand } from './collect'
 import { makeThumb, canThumb } from './thumbs'
 import DuplicatesPage from './DuplicatesPage'
+import { TrashPage, MacLinkPage, linkHealth } from './TrashAndLink'
 import FilamentPage from './FilamentPage'
 import GoneFromMac from './GoneFromMac'
 import { useCardEntrance, useEntrance } from './motion'
 import DesignSteps from './DesignSteps'
 import {
-  loadAll, saveFile, saveSet, saveDesign, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, markRemoved, reportProblem, changeFolder, moveToFolder,
+  loadAll, saveFile, saveSet, saveDesign, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, trashFiles, restoreFiles, emptyTrash, syncNow, markRemoved, reportProblem, changeFolder, moveToFolder,
 } from './store'
 
 // Print Hub: a catalog of 3D-print files with a print log per file, plus
@@ -77,6 +78,8 @@ export default function PrintHub() {
   const [materials, setMaterials] = useState([])
   const [projects, setProjects] = useState([])
   const [removed, setRemoved] = useState([]) // Mac cleanup list
+  const [trash, setTrash] = useState([])
+  const [link, setLink] = useState(null) // Mac link: { seen, status, inbox, scanPending }
   const [macCheck, setMacCheck] = useState(null) // last 'Compare with my Mac' result
   const [selecting, setSelecting] = useState(false)
   const [picked, setPicked] = useState(() => new Set())
@@ -123,12 +126,22 @@ export default function PrintHub() {
     setDesigns(data.designs || {})
     setProjects(data.projects || [])
     setRemoved(data.removed || [])
+    setTrash(data.trash || [])
+    setLink(data.link || null)
     setMacCheck(data.macCheck || null)
     setDraft((d) => (data.printers.some((p) => p.name === d.printer) ? d : { ...d, printer: data.printers[0]?.name || '' }))
     setLoad({ state: 'ready', error: '' })
   }, [])
   const fail = useCallback((e) => setLoad({ state: 'error', error: e.message || 'Could not reach the database' }), [])
   useEffect(() => { fetchLibrary().then(apply, fail) }, [apply, fail])
+  // Fresh data when coming back to the tab (files the Mac sent, link status),
+  // unless uploads or previews are in progress
+  const busyRef = useRef(false)
+  useEffect(() => {
+    const onShow = () => { if (document.visibilityState === 'visible' && !busyRef.current) fetchLibrary().then(apply, () => {}) }
+    document.addEventListener('visibilitychange', onShow)
+    return () => document.removeEventListener('visibilitychange', onShow)
+  }, [apply])
   const retry = () => { setLoad({ state: 'loading', error: '' }); fetchLibrary().then(apply, fail) }
 
   // Remember the last printer/material/temps on this device
@@ -153,6 +166,7 @@ export default function PrintHub() {
   const thumbBusy = useRef(false)
   const [thumbProgress, setThumbProgress] = useState(null) // { done, total }
   const [thumbErrors, setThumbErrors] = useState({}) // file id -> why its preview failed
+  useEffect(() => { busyRef.current = !!thumbProgress || Object.keys(uploading).length > 0 }, [thumbProgress, uploading])
   const runThumbs = useCallback(async () => {
     if (thumbBusy.current) return
     thumbBusy.current = true
@@ -263,14 +277,13 @@ export default function PrintHub() {
     const added = ok.map(({ file: f, folder }) => {
       const parts = f.name.split('.')
       const ext = parts.pop().toLowerCase()
-      // file name first; if it says nothing, the folder names can
-      const pr = dropProject || (matchProject(parts.join('.'), projects) || matchProject(folder, projects))?.project || null
+      const auto = autoPlace(parts.join('.'), folder, projects)
+      const pr = dropProject || auto.project
       // folder inside the project: the one being viewed, else a Mac subfolder with the same name
       const segs = folder.split('/').map(normalize)
       const sub = pr === dropProject && activeFolder && activeFolder !== LOOSE ? activeFolder
         : (pr?.folders || []).find((fo) => segs.includes(normalize(fo))) || null
-      // the top folder's name becomes a tag, e.g. "labels"
-      const folderTag = normalize(folder.split('/')[0]).replace(/ /g, '-').slice(0, 40)
+      const folderTag = auto.tag
       return {
         entry: {
           id: uid('f'), name: parts.join('.'),
@@ -514,18 +527,42 @@ export default function PrintHub() {
   const gridRef = useCardEntrance([view, cat, project, tag, openSet, sort, showPieces, q, activeFolder].join('|'))
   const sheetRef = useEntrance({ y: 24 }, moreOpen)
   const toastRef = useEntrance({ y: 12 }, toast)
-  // Delete one or many; they go on the Mac cleanup list
+  // Delete one or many: into the Trash (files from the Mac inbox also move
+  // into its _trash folder on the Mac)
   const removeFiles = (ids) => {
     const gone = filesRef.current.filter((f) => ids.includes(f.id))
     if (!gone.length) return
     const label = gone.length === 1 ? `"${gone[0].name}"` : `${gone.length} files`
-    if (!window.confirm(`Delete ${label} from Print Hub? They'll be added to the Mac cleanup list.`)) return
+    const now = Date.now()
     setFiles((fs) => fs.filter((f) => !ids.includes(f.id)))
-    setRemoved((r) => [...gone.map((f) => ({ id: f.id, name: f.name, ext: f.ext, size: f.size, sourcePath: f.sourcePath || null, removedAt: Date.now() })), ...r.filter((x) => !ids.includes(x.id))])
+    setTrash((t) => [...gone.map((f) => ({ ...f, trashedAt: now })), ...t])
     setSel(null)
     setPicked(new Set())
     setSelecting(false)
-    deleteFiles(ids).then(() => showToast(`Deleted ${label} · added to Mac cleanup`)).catch(saveFailed)
+    trashFiles(ids).then(() => showToast(`Moved ${label} to Trash`)).catch(saveFailed)
+  }
+  const restore = (ids) => {
+    const back = trash.filter((f) => ids.includes(f.id))
+    setTrash((t) => t.filter((f) => !ids.includes(f.id)))
+    setFiles((fs) => [...back.map((f) => ({ ...f, trashedAt: null })), ...fs])
+    restoreFiles(ids).then(() => showToast(`Restored ${back.length === 1 ? `"${back[0].name}"` : `${back.length} files`}`)).catch(saveFailed)
+  }
+  const deleteForever = (ids) => {
+    const gone = trash.filter((f) => ids.includes(f.id))
+    const label = gone.length === 1 ? `"${gone[0].name}"` : `${gone.length} files`
+    if (!window.confirm(`Delete ${label} for good? This can't be undone in Print Hub.`)) return
+    setTrash((t) => t.filter((f) => !ids.includes(f.id)))
+    deleteFiles(ids).then(() => showToast(`Deleted ${label} for good`)).catch(saveFailed)
+  }
+  const clearTrash = () => {
+    if (!window.confirm(`Empty the Trash? ${trash.length} file${trash.length === 1 ? '' : 's'} will be deleted for good.`)) return
+    setTrash([])
+    emptyTrash().then(() => showToast('Trash emptied')).catch(saveFailed)
+  }
+  const requestSync = () => {
+    setLink((l) => (l ? { ...l, scanPending: true } : l))
+    syncNow().then(() => showToast('Your Mac will sync within a minute')).catch(saveFailed)
+    setTimeout(() => { if (!busyRef.current) fetchLibrary().then(apply, () => {}) }, 75000)
   }
   const togglePick = (id) => setPicked((p) => { const n = new Set(p); if (n.has(id)) n.delete(id); else n.add(id); return n })
 
@@ -672,6 +709,7 @@ export default function PrintHub() {
             )}
             <NavItem label="Duplicates" count="" active={view === 'duplicates'} onClick={() => setView('duplicates')} />
             <NavItem label="Mac cleanup" attention count={removed.length} active={view === 'cleanup'} onClick={() => setView('cleanup')} />
+            <NavItem label="Trash" count={trash.length || ''} active={view === 'trash'} onClick={() => setView('trash')} />
           </nav>
           <nav className="ph-nav" aria-label="Library">
             <div className="ph-label">Library</div>
@@ -692,6 +730,7 @@ export default function PrintHub() {
             <NavItem label="Printers" count={printers.length} active={view === 'printers'} onClick={() => setView('printers')} />
             <NavItem label="Materials" count={materials.length} active={view === 'materials'} onClick={() => setView('materials')} />
             <NavItem label="Filament" count={spools.length} active={view === 'filament'} onClick={() => setView('filament')} />
+            <NavItem label="Mac link" count={<span className={'ph-link-dot is-' + linkHealth(link).tone} />} active={view === 'link'} onClick={() => setView('link')} />
           </nav>
           {view === 'catalog' && allTags.length > 0 && (
             <div className="ph-tags-block">
@@ -976,6 +1015,14 @@ export default function PrintHub() {
               }} />
           )}
 
+          {load.state === 'ready' && view === 'trash' && (
+            <TrashPage trash={trash} onRestore={restore} onDelete={deleteForever} onEmpty={clearTrash} />
+          )}
+
+          {load.state === 'ready' && view === 'link' && (
+            <MacLinkPage link={link} onSync={requestSync} />
+          )}
+
           {load.state === 'ready' && view === 'cleanup' && (
             <CleanupPage
               removed={removed}
@@ -1035,7 +1082,7 @@ export default function PrintHub() {
           <button disabled={view !== 'catalog' || !shown.length} onClick={() => { setSelecting(true); setMoreOpen(false) }}>
             <span aria-hidden="true">✓</span>Select
           </button>
-          <button className={moreOpen || ['printers', 'materials', 'filament', 'duplicates', 'cleanup'].includes(view) ? 'is-on' : ''} onClick={() => setMoreOpen((v) => !v)}>
+          <button className={moreOpen || ['printers', 'materials', 'filament', 'duplicates', 'trash', 'link', 'cleanup'].includes(view) ? 'is-on' : ''} onClick={() => setMoreOpen((v) => !v)}>
             <span aria-hidden="true">⋯</span>More
           </button>
         </nav>
@@ -1044,8 +1091,8 @@ export default function PrintHub() {
         <>
           <div className="ph-backdrop ph-sheet-backdrop" onClick={() => setMoreOpen(false)} />
           <div className="ph-sheet" role="dialog" aria-label="More" ref={sheetRef}>
-            {[['Tidy up', [['duplicates', 'Duplicates', ''], ['cleanup', 'Mac cleanup', removed.length]]],
-              ['Settings', [['printers', 'Printers', printers.length], ['materials', 'Materials', materials.length], ['filament', 'Filament', spools.length]]]].map(([group, items]) => (
+            {[['Tidy up', [['duplicates', 'Duplicates', ''], ['cleanup', 'Mac cleanup', removed.length], ['trash', 'Trash', trash.length || '']]],
+              ['Settings', [['printers', 'Printers', printers.length], ['materials', 'Materials', materials.length], ['filament', 'Filament', spools.length], ['link', 'Mac link', <span key="dot" className={'ph-link-dot is-' + linkHealth(link).tone} />]]]].map(([group, items]) => (
               <div key={group} className="ph-sheet-group" role="group" aria-label={group}>
                 <div className="ph-label">{group}</div>
                 {items.map(([v, l, n]) => (
