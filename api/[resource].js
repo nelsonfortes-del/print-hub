@@ -3,7 +3,7 @@ import {
   httpError, readRaw, blobToken, blobOn, databaseUrl,
   loadAll, listRemoved, saveMacInventory, saveSet, deleteSet, saveFile, attachFile, deleteFile, deleteFiles, markRemoved, fileForDownload, changeFolder, moveToFolder,
   savePrinter, saveMaterial, saveProject, saveSpool, deleteProfile,
-  saveLocal, openStored, MAX_FILE_BYTES, BLOB_PREFIX, saveThumb, readThumb, trashFiles, restoreFiles, emptyTrash,
+  saveLocal, openStored, MAX_FILE_BYTES, BLOB_PREFIX, saveThumb, readThumb, saveDesign, trashFiles, restoreFiles, emptyTrash,
 } from './_lib/printhub.js'
 import { linkTasks, linkDone, linkScan, linkTicket, linkUploaded, requestScan, macAppZip, hubOrigin } from './_lib/link.js'
 import { cleanupScript, inventoryScript, syncScript } from '../src/cleanup.js'
@@ -124,6 +124,8 @@ export default async function handler(req, res) {
       res.setHeader('cache-control', 'no-store')
       return res.end(cleanupScript(await listRemoved()))
     }
+
+    if (resource === 'design' && method === 'PUT') return res.json(await saveDesign(body))
 
     if (resource === 'sets') {
       if (method === 'PUT') return res.json(await saveSet(body))

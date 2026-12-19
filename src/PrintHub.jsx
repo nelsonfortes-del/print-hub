@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { versionInfo, versionGroups } from './versions.js'
 import './printhub.css'
 import { autoPlace, normalize } from './autosort'
 import { grabDropped, fromPicker, expand } from './collect'
@@ -8,8 +9,9 @@ import { TrashPage, MacLinkPage, linkHealth } from './TrashAndLink'
 import FilamentPage from './FilamentPage'
 import GoneFromMac from './GoneFromMac'
 import { useCardEntrance, useEntrance } from './motion'
+import DesignSteps from './DesignSteps'
 import {
-  loadAll, saveFile, saveSet, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, trashFiles, restoreFiles, emptyTrash, syncNow, markRemoved, reportProblem, changeFolder, moveToFolder,
+  loadAll, saveFile, saveSet, saveDesign, deleteSet, saveProfile, deleteProfile, uploadFile, downloadUrl, thumbUrl, saveThumb, fetchStoredFile, deleteFiles, trashFiles, restoreFiles, emptyTrash, syncNow, markRemoved, reportProblem, changeFolder, moveToFolder,
 } from './store'
 
 // Print Hub: a catalog of 3D-print files with a print log per file, plus
@@ -72,6 +74,7 @@ export default function PrintHub() {
   const [files, setFiles] = useState([])
   const [printers, setPrinters] = useState([])
   const [spools, setSpools] = useState([]) // filament inventory
+  const [designs, setDesigns] = useState({}) // design steps per project id
   const [materials, setMaterials] = useState([])
   const [projects, setProjects] = useState([])
   const [removed, setRemoved] = useState([]) // Mac cleanup list
@@ -88,6 +91,7 @@ export default function PrintHub() {
   const [sets, setSets] = useState([]) // multi-piece prints
   const [openSet, setOpenSet] = useState(null) // id of the set being viewed
   const [showPieces, setShowPieces] = useState(false) // list set pieces as single files too
+  const [showVersions, setShowVersions] = useState(false) // list every version, not just the newest
   const [tag, setTag] = useState(null)
   const [project, setProject] = useState(null) // project id filter
   const [folder, setFolder] = useState(null) // folder inside the project: null = all, LOOSE = no folder
@@ -119,6 +123,7 @@ export default function PrintHub() {
     setPrinters(data.printers)
     setMaterials(data.materials)
     setSpools(data.spools || [])
+    setDesigns(data.designs || {})
     setProjects(data.projects || [])
     setRemoved(data.removed || [])
     setTrash(data.trash || [])
@@ -590,7 +595,22 @@ export default function PrintHub() {
       (!tag || st.allTags.includes(tag)) &&
       (!ql || [st.name, st.notes].some((v) => (v || '').toLowerCase().includes(ql)) || st.pieces.some((f) => shownName(f).toLowerCase().includes(ql))))
   }, [sets, files, curSet, showPieces, activeFolder, cat, project, tag, ql]) // eslint-disable-line react-hooks/exhaustive-deps
-  const items = [...setCards, ...shown].sort(fileSort)
+  // Versions of one model ("… v1", "… v2", "… FINAL"): one card, the newest version
+  const allVersions = useMemo(() => versionGroups(files, fileDate), [files])
+  const versionsOf = (f) => { const v = versionInfo(f.name); return v && !f.setId ? allVersions.get(v.key) || null : null }
+  const collapseVersions = !showVersions && !curSet && !selecting && cat !== 'Missing'
+  const shownTop = useMemo(() => {
+    if (!collapseVersions) return shown
+    const best = new Map()
+    for (const f of shown) {
+      const v = versionInfo(f.name)
+      if (!v || f.setId || !allVersions.has(v.key)) continue
+      const b = best.get(v.key)
+      if (!b || v.rank > versionInfo(b.name).rank || (v.rank === versionInfo(b.name).rank && fileDate(f) > fileDate(b))) best.set(v.key, f)
+    }
+    return shown.filter((f) => { const v = versionInfo(f.name); return !v || f.setId || !best.has(v.key) || best.get(v.key) === f })
+  }, [shown, collapseVersions, allVersions])
+  const items = [...setCards, ...shownTop].sort(fileSort)
   // Cards whose names start the same way: lead with the part that differs
   const prefixCount = useMemo(() => {
     const c = new Map()
@@ -767,6 +787,9 @@ export default function PrintHub() {
                   {!curSet && cat !== 'Missing' && sets.length > 0 && (
                     <label className="ph-toggle"><input type="checkbox" checked={showPieces} onChange={(e) => setShowPieces(e.target.checked)} /> Show set pieces</label>
                   )}
+                  {!curSet && cat !== 'Missing' && allVersions.size > 0 && (
+                    <label className="ph-toggle"><input type="checkbox" checked={showVersions} onChange={(e) => setShowVersions(e.target.checked)} /> Show all versions</label>
+                  )}
                   <select className="ph-proj-select" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort files">
                     {Object.entries(SORTS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
                   </select>
@@ -831,6 +854,16 @@ export default function PrintHub() {
                 </div>
               )}
               {activeProject?.notes && <div className="ph-project-notes">{activeProject.notes}</div>}
+              {activeProject && !selecting && (
+                <DesignSteps key={activeProject.id} project={activeProject} files={projectFiles}
+                  design={designs[activeProject.id] || {}}
+                  onSave={(d) => {
+                    const prev = designs[activeProject.id]
+                    setDesigns((m) => ({ ...m, [activeProject.id]: d }))
+                    return saveDesign({ projectId: activeProject.id, ...d }).catch((e) => { setDesigns((m) => ({ ...m, [activeProject.id]: prev })); saveFailed(e) })
+                  }}
+                  onOpenFile={(id) => setSel(id)} showToast={showToast} />
+              )}
               {activeProject && (
                 <div className="ph-folders">
                   <button className={'ph-folder' + (!activeFolder ? ' is-on' : '')} onClick={() => setFolder(null)}>
@@ -920,7 +953,10 @@ export default function PrintHub() {
                               {n.sub && <span className="ph-card-prefix">{n.sub}</span>}
                             </div>
                           ) })()}
-                          <div className="ph-card-date ph-mono">{fmtDate(sort === 'added' ? f.added : fileDate(f))}</div>
+                          <div className="ph-card-date ph-mono">
+                            {fmtDate(sort === 'added' ? f.added : fileDate(f))}
+                            {(() => { const vs = versionsOf(f); return vs && <span className="ph-ver-chip" title={vs.map((x) => versionInfo(x.name).label).join(', ')}>{versionInfo(f.name).label} · {vs.length} versions</span> })()}
+                          </div>
                           <div className="ph-card-meta">
                             <span className="ph-ellipsis">{activeProject ? (f.subfolder || 'Not in a folder') : (projectName(f.projectId) || f.category)}</span>
                             {uploading[f.id] != null
@@ -1085,6 +1121,8 @@ export default function PrintHub() {
           onFav={() => toggleFav(selected.id)}
           onDelete={() => removeFiles([selected.id])}
           update={(fn) => updateFile(selected.id, fn)}
+          versions={versionsOf(selected)}
+          onOpenFile={(id) => setSel(id)}
           showToast={showToast}
           onNewFolder={addFolder}
         />
@@ -1238,7 +1276,7 @@ function ProfileTable({ title, addLabel, sub, minWidth, cols, headers, kind, row
   )
 }
 
-function Drawer({ onNewFolder, file, uploadPct, thumbError, thumbBusy, onRetryThumb, printers, materials, projects, draft, setDraft, onClose, onFav, onDelete, update, showToast }) {
+function Drawer({ onNewFolder, versions, onOpenFile, file, uploadPct, thumbError, thumbBusy, onRetryThumb, printers, materials, projects, draft, setDraft, onClose, onFav, onDelete, update, showToast }) {
   const backdropRef = useEntrance({}, 'open')
   const panelRef = useEntrance({ x: 28 }, file.id)
   const [price, setPrice] = useState(file.price ?? '')
@@ -1318,6 +1356,27 @@ function Drawer({ onNewFolder, file, uploadPct, thumbError, thumbBusy, onRetryTh
               {file.ext.toUpperCase()} · {fmtSize(file.size)}{file.modified ? ` · file date ${fmtDate(file.modified)}` : ''} · added {fmtDate(file.added)}
             </div>
           </div>
+
+          {versions && (
+            <div className="ph-col8">
+              <div className="ph-field-label">Versions</div>
+              <div className="ph-ver-list">
+                {versions.map((v) => {
+                  const here = v.id === file.id
+                  return (
+                    <button key={v.id} className={'ph-ver-row' + (here ? ' is-here' : '')} disabled={here} onClick={() => onOpenFile(v.id)}>
+                      <span className="ph-ver-label ph-mono">{versionInfo(v.name).label}</span>
+                      <span className="ph-ellipsis ph-ver-name">{v.name}.{v.ext}</span>
+                      <span className="ph-mono ph-meta">{fmtDate(fileDate(v))}</span>
+                      {v.stage === 'final' && <span className="ph-ver-final">✓ Final</span>}
+                      {here && <span className="ph-meta">Open</span>}
+                    </button>
+                  )
+                })}
+              </div>
+              <span className="ph-hint">Grouped by name: same name with v1, v2 or FINAL. The printer nickname (K1, K4, 5M) is ignored.</span>
+            </div>
+          )}
 
           <label className="ph-lbl">Title
             <BlurField className="ph-input" value={file.title || ''} placeholder={file.name}
